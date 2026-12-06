@@ -20,10 +20,73 @@ import (
 const probeProperty = "rollops.protocol-probe"
 
 type probeState struct {
-	Kind         string                       `json:"kind"`
-	Version      int64                        `json:"_version"`
-	Environments map[string]struct{ On bool } `json:"environments"`
-	Properties   map[string]probeMetadata     `json:"customProperties"`
+	Kind       string `json:"kind"`
+	Version    int64  `json:"_version"`
+	Variations []struct {
+		Value *bool `json:"value"`
+	} `json:"variations"`
+	Environments map[string]probeEnvironment `json:"environments"`
+	Properties   map[string]probeMetadata    `json:"customProperties"`
+}
+
+type probeEnvironment struct {
+	On             *bool             `json:"on"`
+	Archived       bool              `json:"archived"`
+	OffVariation   *int              `json:"offVariation"`
+	Rules          []json.RawMessage `json:"rules,omitempty"`
+	Prerequisites  []json.RawMessage `json:"prerequisites,omitempty"`
+	Targets        []json.RawMessage `json:"targets,omitempty"`
+	ContextTargets []json.RawMessage `json:"contextTargets,omitempty"`
+	Fallthrough    struct {
+		Variation *int `json:"variation,omitempty"`
+		Rollout   *struct {
+			Kind       string `json:"kind,omitempty"`
+			Variations []struct {
+				Variation *int `json:"variation"`
+				Weight    *int `json:"weight"`
+			} `json:"variations"`
+		} `json:"rollout,omitempty"`
+	} `json:"fallthrough"`
+}
+
+type reviewedRollout struct {
+	on         bool
+	percentage int
+	trueBucket int
+}
+
+func (s probeState) reviewedRollout(key string) (reviewedRollout, error) {
+	env, ok := s.Environments[key]
+	if !ok || s.Kind != "boolean" || s.Version <= 0 || env.On == nil || env.Archived ||
+		len(env.Rules)+len(env.Prerequisites)+len(env.Targets)+len(env.ContextTargets) != 0 {
+		return reviewedRollout{}, errors.New("require an unarchived, untargeted boolean flag environment")
+	}
+	if len(s.Variations) != 2 || s.Variations[0].Value == nil || s.Variations[1].Value == nil ||
+		*s.Variations[0].Value == *s.Variations[1].Value {
+		return reviewedRollout{}, errors.New("require exactly one true and one false variation")
+	}
+	trueVariation := 0
+	if *s.Variations[1].Value {
+		trueVariation = 1
+	}
+	if env.OffVariation == nil || *env.OffVariation != 1-trueVariation {
+		return reviewedRollout{}, errors.New("require the false variation when disabled")
+	}
+	rollout := env.Fallthrough.Rollout
+	if env.Fallthrough.Variation != nil || rollout == nil || (rollout.Kind != "" && rollout.Kind != "rollout") ||
+		len(rollout.Variations) != 2 {
+		return reviewedRollout{}, errors.New("require a two-bucket percentage fallthrough")
+	}
+	a, b := rollout.Variations[0], rollout.Variations[1]
+	if a.Variation == nil || b.Variation == nil || *a.Variation < 0 || *a.Variation > 1 || *b.Variation != 1-*a.Variation ||
+		a.Weight == nil || b.Weight == nil || *a.Weight < 0 || *a.Weight > 100000 || *b.Weight != 100000-*a.Weight ||
+		*a.Weight%1000 != 0 {
+		return reviewedRollout{}, errors.New("require complementary whole-percentage buckets for both boolean variations")
+	}
+	if *a.Variation == trueVariation {
+		return reviewedRollout{on: *env.On, percentage: *a.Weight / 1000, trueBucket: 0}, nil
+	}
+	return reviewedRollout{on: *env.On, percentage: *b.Weight / 1000, trueBucket: 1}, nil
 }
 
 type probeMetadata struct {
@@ -38,7 +101,8 @@ type probeOperation struct {
 }
 
 // TestLiveReviewedPatch uses an explicitly selected, disposable boolean flag.
-// The flag should have no active application consumers or approval rules. It
+// The flag needs two boolean variations, a percentage fallthrough, and no
+// active application consumers, targeting, prerequisites, or approval rules. It
 // retains probe metadata so a later API read can verify committed receipts.
 func TestLiveReviewedPatch(t *testing.T) {
 	flag := os.Getenv("LAUNCHDARKLY_REVIEWED_TEST_FLAG")
@@ -69,37 +133,45 @@ func TestLiveReviewedPatch(t *testing.T) {
 
 func runReviewedPatchProbe(t *testing.T, client *http.Client, endpoint, token, env string) {
 	t.Helper()
-	read := func() probeState {
+	read := func() (probeState, reviewedRollout) {
 		t.Helper()
 		status, state, err := probeRequest(t, client, token, http.MethodGet, endpoint, nil)
-		_, hasEnvironment := state.Environments[env]
-		if err != nil || status != http.StatusOK || state.Version <= 0 || state.Kind != "boolean" || !hasEnvironment {
+		if err != nil || status != http.StatusOK {
 			t.Fatalf("read disposable flag: HTTP %d, error %v", status, err)
 		}
-		return state
+		rollout, err := state.reviewedRollout(env)
+		if err != nil {
+			t.Fatalf("unsupported disposable flag: %v", err)
+		}
+		return state, rollout
 	}
-	initial := read()
+	initial, initialRollout := read()
+	desired := initialRollout
+	desired.on = !initialRollout.on
+	desired.percentage = (initialRollout.percentage + 1) % 101
 	firstReceipt := fmt.Sprintf("first-%d", initial.Version)
 	secondReceipt := fmt.Sprintf("second-%d", initial.Version)
-	initialOn := initial.Environments[env].On
-	onPath := "/environments/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(env) + "/on"
+	envPath := "/environments/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(env)
 
-	patch := func(client *http.Client, endpoint, versionPath string, before probeState, on bool, receipt string) (int, probeState, error) {
+	patch := func(client *http.Client, endpoint, versionPath string, before probeState, value reviewedRollout, receipt string) (int, probeState, error) {
 		property := probeMetadata{Name: "Rollops protocol probe", Value: append(slices.Clone(before.Properties[probeProperty].Value), receipt)}
 		metadata := probeOperation{Op: "add", Path: "/customProperties/" + probeProperty, Value: property}
 		if before.Properties == nil {
 			metadata = probeOperation{Op: "add", Path: "/customProperties", Value: map[string]probeMetadata{probeProperty: property}}
 		}
+		weights := envPath + "/fallthrough/rollout/variations"
 		ops := []probeOperation{
 			{Op: "test", Path: versionPath, Value: before.Version},
-			{Op: "replace", Path: onPath, Value: on},
+			{Op: "replace", Path: envPath + "/on", Value: value.on},
+			{Op: "replace", Path: fmt.Sprintf("%s/%d/weight", weights, value.trueBucket), Value: value.percentage * 1000},
+			{Op: "replace", Path: fmt.Sprintf("%s/%d/weight", weights, 1-value.trueBucket), Value: (100 - value.percentage) * 1000},
 			metadata,
 		}
 		return probeRequest(t, client, token, http.MethodPatch, endpoint, ops)
 	}
 	versionPath := ""
 	for _, candidate := range []string{"/_version", "/version"} {
-		status, _, err := patch(client, endpoint+"?dryRun=true", candidate, initial, !initialOn, firstReceipt)
+		status, _, err := patch(client, endpoint+"?dryRun=true", candidate, initial, desired, firstReceipt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,8 +183,8 @@ func runReviewedPatchProbe(t *testing.T, client *http.Client, endpoint, token, e
 	if versionPath == "" {
 		t.Fatal("neither flag version path was accepted for a combined flag and metadata patch")
 	}
-	if afterDryRun := read(); afterDryRun.Version != initial.Version ||
-		afterDryRun.Environments[env].On != initialOn ||
+	if afterDryRun, afterRollout := read(); afterDryRun.Version != initial.Version ||
+		afterRollout != initialRollout ||
 		!slices.Equal(afterDryRun.Properties[probeProperty].Value, initial.Properties[probeProperty].Value) {
 		t.Fatal("dry-run patch changed the flag or receipt")
 	}
@@ -127,7 +199,7 @@ func runReviewedPatchProbe(t *testing.T, client *http.Client, endpoint, token, e
 	for _, receipt := range []string{firstReceipt, secondReceipt} {
 		go func(receipt string) {
 			<-start
-			status, _, err := patch(client, endpoint, versionPath, initial, !initialOn, receipt)
+			status, _, err := patch(client, endpoint, versionPath, initial, desired, receipt)
 			done <- patchResult{status: status, err: err}
 		}(receipt)
 	}
@@ -140,21 +212,21 @@ func runReviewedPatchProbe(t *testing.T, client *http.Client, endpoint, token, e
 		t.Fatalf("expected one commit for same-revision writers: HTTP %d and %d, errors %v and %v",
 			a.status, b.status, a.err, b.err)
 	}
-	committed := read()
+	committed, committedRollout := read()
 	receipt := committed.Properties[probeProperty].Value
-	if committed.Version != initial.Version+1 || committed.Environments[env].On == initialOn ||
+	if committed.Version != initial.Version+1 || committedRollout != desired ||
 		len(receipt) != len(initial.Properties[probeProperty].Value)+1 ||
 		!slices.Equal(receipt[:len(receipt)-1], initial.Properties[probeProperty].Value) ||
 		(receipt[len(receipt)-1] != firstReceipt && receipt[len(receipt)-1] != secondReceipt) {
 		t.Fatal("the winner did not commit flag, next revision and receipt together")
 	}
 
-	status, _, err := patch(client, endpoint, versionPath, initial, initialOn, "stale")
+	status, _, err := patch(client, endpoint, versionPath, initial, initialRollout, "stale")
 	if err != nil || !probeConflict(status) {
 		t.Fatalf("stale revision: HTTP %d, error %v", status, err)
 	}
-	afterStale := read()
-	if afterStale.Version != committed.Version || afterStale.Environments[env].On == initialOn ||
+	afterStale, afterStaleRollout := read()
+	if afterStale.Version != committed.Version || afterStaleRollout != desired ||
 		!slices.Equal(afterStale.Properties[probeProperty].Value, receipt) {
 		t.Fatal("the stale update changed the flag or receipt")
 	}
@@ -176,22 +248,22 @@ func runReviewedPatchProbe(t *testing.T, client *http.Client, endpoint, token, e
 		lostResponse = true
 		return nil, errors.New("simulated lost response")
 	})
-	status, _, err = patch(&losingClient, endpoint, versionPath, committed, initialOn, restoreReceipt)
+	status, _, err = patch(&losingClient, endpoint, versionPath, committed, initialRollout, restoreReceipt)
 	if !lostResponse || err == nil || status != 0 {
 		t.Fatalf("restore with a lost response: HTTP %d, error %v", status, err)
 	}
 
-	restored := read()
-	if restored.Version != committed.Version+1 || restored.Environments[env].On != initialOn ||
+	restored, restoredRollout := read()
+	if restored.Version != committed.Version+1 || restoredRollout != initialRollout ||
 		!slices.Equal(restored.Properties[probeProperty].Value, append(slices.Clone(receipt), restoreReceipt)) {
 		t.Fatal("reading after a lost response did not recover the restore receipt and the earlier receipt")
 	}
-	status, _, err = patch(client, endpoint, versionPath, committed, initialOn, restoreReceipt)
+	status, _, err = patch(client, endpoint, versionPath, committed, initialRollout, restoreReceipt)
 	if err != nil || !probeConflict(status) {
 		t.Fatalf("reissuing the committed restore patch: HTTP %d, error %v", status, err)
 	}
-	if replay := read(); replay.Version != restored.Version ||
-		replay.Environments[env].On != initialOn ||
+	if replay, replayRollout := read(); replay.Version != restored.Version ||
+		replayRollout != restoredRollout ||
 		!slices.Equal(replay.Properties[probeProperty].Value, restored.Properties[probeProperty].Value) {
 		t.Fatal("reissuing the patch changed the flag or receipts")
 	}
@@ -239,7 +311,9 @@ func TestReviewedPatchProbe(t *testing.T) {
 	const env = "probe-stage"
 	var state probeState
 	if err := json.Unmarshal([]byte(`{"kind":"boolean","_version":41,
- "environments":{"probe-stage":{"on":false}},"customProperties":{
+ "variations":[{"value":false},{"value":true}],
+ "environments":{"probe-stage":{"on":false,"offVariation":0,"fallthrough":{"rollout":{"variations":[
+   {"variation":0,"weight":75000},{"variation":1,"weight":25000}]}}}},"customProperties":{
    "rollops.protocol-probe":{"name":"Rollops protocol probe","value":["previous"]},
    "other":{"name":"Other","value":["preserve"]}}}`), &state); err != nil {
 		t.Fatal(err)
@@ -263,11 +337,11 @@ func TestReviewedPatchProbe(t *testing.T) {
 					Value json.RawMessage `json:"value"`
 				} `json:"patch"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Patch) != 3 {
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Patch) != 5 {
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				return
 			}
-			match, exposure, metadata := request.Patch[0], request.Patch[1], request.Patch[2]
+			match, exposure, trueWeight, falseWeight, metadata := request.Patch[0], request.Patch[1], request.Patch[2], request.Patch[3], request.Patch[4]
 			if match.Op != "test" || match.Path != "/version" {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -275,9 +349,16 @@ func TestReviewedPatchProbe(t *testing.T) {
 			var revision int64
 			var on bool
 			var marker probeMetadata
+			var trueBucketWeight, falseBucketWeight int
+			bucketPath := "/environments/" + env + "/fallthrough/rollout/variations"
 			if json.Unmarshal(match.Value, &revision) != nil ||
 				exposure.Op != "replace" || exposure.Path != "/environments/"+env+"/on" ||
 				json.Unmarshal(exposure.Value, &on) != nil ||
+				trueWeight.Op != "replace" || trueWeight.Path != bucketPath+"/1/weight" ||
+				falseWeight.Op != "replace" || falseWeight.Path != bucketPath+"/0/weight" ||
+				json.Unmarshal(trueWeight.Value, &trueBucketWeight) != nil ||
+				json.Unmarshal(falseWeight.Value, &falseBucketWeight) != nil ||
+				trueBucketWeight < 0 || trueBucketWeight > 100000 || falseBucketWeight != 100000-trueBucketWeight ||
 				metadata.Op != "add" || metadata.Path != "/customProperties/"+probeProperty ||
 				json.Unmarshal(metadata.Value, &marker) != nil {
 				w.WriteHeader(http.StatusUnprocessableEntity)
@@ -289,7 +370,11 @@ func TestReviewedPatchProbe(t *testing.T) {
 			}
 			if r.URL.Query().Get("dryRun") != "true" {
 				state.Version++
-				state.Environments[env] = struct{ On bool }{On: on}
+				environment := state.Environments[env]
+				environment.On = &on
+				environment.Fallthrough.Rollout.Variations[1].Weight = &trueBucketWeight
+				environment.Fallthrough.Rollout.Variations[0].Weight = &falseBucketWeight
+				state.Environments[env] = environment
 				state.Properties[probeProperty] = marker
 			}
 		default:
